@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import * as cheerio from "cheerio";
 import { sendAuditReportEmail } from "@/app/lib/send-audit-report-email";
 
 const supabase = createClient(
@@ -63,6 +64,16 @@ function extractInternalLinks(html: string, baseUrl: string): string[] {
 
     try {
       const absolute = new URL(href, baseUrl).toString();
+      const path = new URL(absolute).pathname.toLowerCase();
+
+if (
+  path.startsWith("/wp-json/") ||
+  path === "/wp-json" ||
+  path.startsWith("/wp-admin/") ||
+  path.startsWith("/wp-login")
+) {
+  continue;
+}
 
       if (
         absolute.includes(".css") ||
@@ -109,6 +120,43 @@ function countTag(html: string, tag: string): number {
   return (html.match(regex) || []).length;
 }
 
+function countEnquiryForms(html: string): number {
+  const $ = cheerio.load(html);
+  let count = 0;
+
+  $("form").each((_, form) => {
+    const element = $(form);
+
+    const details = [
+      element.attr("id") || "",
+      element.attr("class") || "",
+      element.attr("action") || "",
+      element.find("input, textarea, select").map((_, field) => {
+        const input = $(field);
+        return [
+          input.attr("name") || "",
+          input.attr("id") || "",
+          input.attr("placeholder") || "",
+          input.attr("type") || "",
+        ].join(" ");
+      }).get().join(" "),
+    ].join(" ").toLowerCase();
+
+    const excluded = 
+    /\b(search|cart|checkout|login|log-in|register|registration|sign-up|signup|newsletter|subscribe|subscription|password|coupon|quantity|add-to-cart)\b/i.test(details);
+
+    const hasContactFields =
+      /\b(email|e-mail|phone|telephone|message|enquiry|inquiry|contact)\b/i.test(details);
+
+    if (!excluded && hasContactFields) {
+      count++;
+    }
+  });
+
+  return count;
+}
+
+
 function extractEmails(html: string): string[] {
   const results = new Set<string>();
   const matches = html.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi);
@@ -122,54 +170,55 @@ function extractEmails(html: string): string[] {
   return [...results];
 }
 
+
 function extractPhones(html: string): string[] {
   const results = new Set<string>();
 
-  const telMatches = [...html.matchAll(/tel:([+\d][\d\s\-()]{6,})/gi)];
+  // Only detect phone numbers explicitly linked by the website.
+  // Avoid matching product codes, dates and IDs in raw HTML.
+  const telMatches = [
+    ...html.matchAll(/tel:([+\d][\d\s\-()]{6,})/gi),
+  ];
+
   for (const match of telMatches) {
     const raw = match[1]?.trim();
-    if (raw) results.add(raw);
-  }
+    if (!raw) continue;
 
-  const textMatches = html.match(
-    /(?:\+?\d{1,3}[\s\-()]*)?(?:\d[\s\-()]*){7,15}/g
-  );
+    const digits = raw.replace(/\D/g, "");
 
-  if (textMatches) {
-    for (const value of textMatches) {
-      const cleaned = value.replace(/[^\d+]/g, "");
-      const digitCount = cleaned.replace(/\D/g, "").length;
-
-      if (digitCount >= 8 && digitCount <= 15) {
-        results.add(value.trim());
-      }
+    // Accept plausible phone-number lengths only.
+    if (digits.length >= 8 && digits.length <= 15) {
+      results.add(raw);
     }
   }
 
   return [...results];
 }
 
+
+
 function detectBookingWidget(html: string): boolean {
   const lower = html.toLowerCase();
 
-  const signals = [
-    "calendly",
-    "acuityscheduling",
-    "simplybook",
-    "book now",
-    "book online",
-    "schedule a call",
-    "schedule call",
-    "schedule consultation",
-    "book a demo",
-    "book demo",
-    "appointment",
-    "reserve now",
-    "request a quote",
+  // Recognisable booking platform integrations.
+  const bookingPlatforms = [
+    "calendly.com",
+    "acuityscheduling.com",
+    "simplybook.me",
+    "cal.com/embed",
+    "squareup.com/appointments",
+    "leadconnectorhq.com/widget/booking/",
+    "app.gohighlevel.com/v2/preview/",
+    "calendar.app.google/",
+    "calendar.google.com/calendar/appointments/",
+    "calendar.google.com/calendar/u/0/appointments/",
   ];
 
-  return signals.some((signal) => lower.includes(signal));
+  return bookingPlatforms.some((platform) =>
+    lower.includes(platform)
+  );
 }
+
 
 function detectProtectionBlock(params: {
   status: number;
@@ -291,11 +340,14 @@ function calculateScores(params: {
   hasPhone: boolean;
   hasBooking: boolean;
   totalForms: number;
+  totalEnquiryForms: number;
+pagesWithNoEnquiryForms: number;
   totalButtons: number;
 }) {
   const {
     totalPages,
     pagesWithNoForms,
+    pagesWithNoEnquiryForms,
     pagesWithNoButtons,
     pagesWithNoH1,
     missingTitleCount,
@@ -304,13 +356,14 @@ function calculateScores(params: {
     hasPhone,
     hasBooking,
     totalForms,
+    totalEnquiryForms,
     totalButtons,
   } = params;
 
   const safeTotalPages = Math.max(totalPages, 1);
 
   const formCoverage = clamp(
-    ((safeTotalPages - pagesWithNoForms) / safeTotalPages) * 100,
+    ((safeTotalPages - pagesWithNoEnquiryForms) / safeTotalPages) * 100,
     0,
     100
   );
@@ -339,7 +392,7 @@ function calculateScores(params: {
   lead_capture_score += hasPhone ? 8 : 0;
   lead_capture_score += hasEmail ? 6 : 0;
   lead_capture_score += hasBooking ? 8 : 0;
-  lead_capture_score += totalForms > 0 ? 6 : 0;
+  lead_capture_score += totalEnquiryForms > 0 ? 6 : 0;
   lead_capture_score += round((formCoverage / 100) * 6);
   lead_capture_score += round((buttonCoverage / 100) * 6);
   lead_capture_score = clamp(lead_capture_score, 0, 40);
@@ -354,7 +407,7 @@ function calculateScores(params: {
 
   let crm_data_score = 0;
   crm_data_score += hasEmail ? 6 : 0;
-  crm_data_score += totalForms > 0 ? 5 : 0;
+  crm_data_score += totalEnquiryForms > 0 ? 5 : 0;
   crm_data_score += round((titleCoverage / 100) * 2);
   crm_data_score += round((metaCoverage / 100) * 2);
   crm_data_score += round((headingCoverage / 100) * 3);
@@ -363,7 +416,7 @@ function calculateScores(params: {
   let automation_score = 0;
   automation_score += hasBooking ? 5 : 0;
   automation_score += hasPhone ? 3 : 0;
-  automation_score += totalForms > 0 ? 4 : 0;
+  automation_score += totalEnquiryForms > 0 ? 4 : 0;
   automation_score += round((formCoverage / 100) * 4);
   automation_score += round((buttonCoverage / 100) * 2);
   automation_score = clamp(automation_score, 0, 18);
@@ -377,15 +430,19 @@ function calculateScores(params: {
   ai_readiness_score += round((metaCoverage / 100) * 2);
   ai_readiness_score = clamp(ai_readiness_score, 0, 17);
 
-  const total_score = clamp(
-    lead_capture_score +
+   const total_score = clamp(
+  round(
+    ((lead_capture_score +
       response_efficiency_score +
       crm_data_score +
       automation_score +
-      ai_readiness_score,
-    0,
-    100
-  );
+      ai_readiness_score) /
+      118) *
+      100
+  ),
+  0,
+  100
+);
 
   return {
     lead_capture_score,
@@ -416,6 +473,7 @@ function buildExecutiveSummary(params: {
   hasPhone: boolean;
   hasEmail: boolean;
   totalForms: number;
+  totalEnquiryForms: number;
   totalPages: number;
   pagesWithNoForms: number;
   pagesWithNoButtons: number;
@@ -435,6 +493,7 @@ function buildExecutiveSummary(params: {
     hasPhone,
     hasEmail,
     totalForms,
+    totalEnquiryForms,
     totalPages,
     pagesWithNoForms,
     pagesWithNoButtons,
@@ -483,7 +542,7 @@ function buildExecutiveSummary(params: {
     hasPhone ? "phone" : null,
     hasEmail ? "email" : null,
     hasBooking ? "booking" : null,
-    totalForms > 0 ? "website forms" : null,
+    totalEnquiryForms > 0 ? "website forms" : null,
   ].filter(Boolean);
 
   const strongText =
@@ -493,7 +552,7 @@ function buildExecutiveSummary(params: {
 
   const weakText =
     weakerAreas.length > 0
-      ? `The main improvement opportunity appears to be ${weakerAreas
+      ? `Based on the visible website features, areas worth reviewing include ${weakerAreas
           .slice(0, 2)
           .join(" and ")}.`
       : "";
@@ -505,7 +564,7 @@ function buildExecutiveSummary(params: {
         )}.`
       : `During the review of ${totalPages} page(s), there were no major structural red flags across headings, titles, or descriptions.`;
 
-  return `${businessName} currently shows a ${readinessLevel} level of enquiry-handling readiness, with an overall score of ${totalScore} out of 100. The visible contact pathways on this site include ${
+  return `${businessName} has a ${readinessLevel} rating for visible website enquiry features, with an overall score of ${totalScore} out of 100. The visible contact pathways on this site include ${
     channels.length > 0 ? channels.join(", ") : "limited contact options"
   }. ${strongText} ${weakText} ${qualityText}`.trim();
 }
@@ -515,6 +574,7 @@ function buildEngagementFlowMap(params: {
   hasPhone: boolean;
   hasBooking: boolean;
   totalForms: number;
+  totalEnquiryForms: number;
   response_efficiency_score: number;
   crm_data_score: number;
   totalPages: number;
@@ -526,6 +586,7 @@ function buildEngagementFlowMap(params: {
     hasPhone,
     hasBooking,
     totalForms,
+    totalEnquiryForms,
     response_efficiency_score,
     crm_data_score,
     totalPages,
@@ -536,7 +597,7 @@ function buildEngagementFlowMap(params: {
   const channels: string[] = [];
   if (hasPhone) channels.push("phone");
   if (hasEmail) channels.push("email");
-  if (totalForms > 0) channels.push("website forms");
+  if (totalEnquiryForms > 0) channels.push("website forms");
   if (hasBooking) channels.push("booking path");
 
   const contactPath =
@@ -564,9 +625,7 @@ function buildEngagementFlowMap(params: {
   }
 
   const crmComment =
-    crm_data_score >= 12
-      ? "There are reasonable signs that enquiries could be captured and followed up in a structured way."
-      : "There are limited signs of structured capture or follow-up readiness behind the visible contact channels.";
+  "The website provides visible contact options, but this scan cannot verify whether enquiries enter a CRM, receive automatic acknowledgements, or are followed up consistently. These processes should be confirmed directly with the business.";
 
   return `Across ${totalPages} scanned page(s), the site appears to rely on ${contactPath}. ${responseComment} ${frictionComment} ${crmComment}`;
 }
@@ -632,10 +691,12 @@ function buildAutomationOpportunityMatrix(params: {
   hasPhone: boolean;
   hasEmail: boolean;
   totalForms: number;
+  totalEnquiryForms: number;
   response_efficiency_score: number;
   crm_data_score: number;
   automation_score: number;
   pagesWithNoForms: number;
+  pagesWithNoEnquiryForms: number;
   pagesWithNoButtons: number;
 }) {
   const {
@@ -644,10 +705,12 @@ function buildAutomationOpportunityMatrix(params: {
     hasPhone,
     hasEmail,
     totalForms,
+    totalEnquiryForms,
     response_efficiency_score,
     crm_data_score,
     automation_score,
     pagesWithNoForms,
+    pagesWithNoEnquiryForms,
     pagesWithNoButtons,
   } = params;
 
@@ -677,7 +740,7 @@ const isRetailOrMedia =
     };
   }
 
-  if (totalForms > 0) {
+  if (totalEnquiryForms > 0) {
     matrix.form_acknowledgement = {
       title: "Acknowledge enquiries straight away",
       description:
@@ -686,7 +749,7 @@ const isRetailOrMedia =
     };
   }
 
-  if (pagesWithNoForms > 0) {
+  if (pagesWithNoEnquiryForms > 0) {
     matrix.capture_coverage = {
       title: "Improve contact access across the site",
       description:
@@ -756,20 +819,24 @@ function buildImplementationBlueprint(params: {
   businessName: string;
   hasPhone: boolean;
   totalForms: number;
+  totalEnquiryForms: number;
   crm_data_score: number;
   automation_score: number;
   hasBooking: boolean;
   pagesWithNoForms: number;
+  pagesWithNoEnquiryForms: number;
   pagesWithNoButtons: number;
 }) {
   const {
     businessName,
     hasPhone,
     totalForms,
+    totalEnquiryForms,
     crm_data_score,
     automation_score,
     hasBooking,
     pagesWithNoForms,
+    pagesWithNoEnquiryForms,
     pagesWithNoButtons,
   } = params;
 
@@ -779,7 +846,7 @@ function buildImplementationBlueprint(params: {
     "Start by cleaning up how enquiries are handled and making sure one person or process clearly owns the response."
   );
 
-  if (pagesWithNoForms > 0 || pagesWithNoButtons > 0) {
+  if (pagesWithNoEnquiryForms > 0 || pagesWithNoButtons > 0) {
     phases.push(
       "Then improve the visibility of contact options and make the next step clearer on weaker pages."
     );
@@ -791,7 +858,7 @@ function buildImplementationBlueprint(params: {
     );
   }
 
-  if (totalForms > 0) {
+  if (totalEnquiryForms > 0) {
     phases.push(
       "After that, add instant acknowledgement and a clearer follow-up path for website form enquiries."
     );
@@ -827,15 +894,23 @@ function buildDetectedStack(params: {
   hasEmail: boolean;
   hasBooking: boolean;
   totalForms: number;
+  totalEnquiryForms: number;
   crm_data_score: number;
 }) {
-  const { hasPhone, hasEmail, hasBooking, totalForms, crm_data_score } = params;
+  const {
+  hasPhone,
+  hasEmail,
+  hasBooking,
+  totalForms,
+  totalEnquiryForms,
+  crm_data_score,
+} = params;
 
   return {
-    website_form: totalForms > 0 ? "Detected" : "Not detected",
+    website_form: totalEnquiryForms > 0 ? "Detected" : "Not detected",
     live_chat: "Not detected",
     ai_chatbot: "Not detected",
-    crm: crm_data_score >= 12 ? "Detected" : "Unclear",
+    crm: "Unclear",
     missed_call_handling: "Not detected",
     after_hours_response:
       hasBooking || hasPhone ? "Possible / unconfirmed" : "Weak or not detected",
@@ -1331,6 +1406,32 @@ export async function POST(req: NextRequest) {
     const homepageDescription = extractMetaDescription(homepageHtml);
     const homepageH1Count = countTag(homepageHtml, "h1");
     const homepageFormCount = countTag(homepageHtml, "form");
+    const homepageEnquiryFormCount = countEnquiryForms(homepageHtml);
+    console.log("[Audit form detection]", {
+  totalForms: homepageFormCount,
+  enquiryForms: homepageEnquiryFormCount,
+});
+
+const $diagnostic = cheerio.load(homepageHtml);
+
+$diagnostic("form").each((index, form) => {
+  const element = $diagnostic(form);
+
+  console.log("[Audit form details]", {
+    formNumber: index + 1,
+    formId: element.attr("id") || "",
+    formClass: element.attr("class") || "",
+    fieldTypes: element
+      .find("input, textarea, select")
+      .map((_, field) =>
+        $diagnostic(field).attr("type") ||
+        field.tagName ||
+        "unknown"
+      )
+      .get(),
+  });
+});
+
     const homepageButtonCount = countTag(homepageHtml, "button");
 
     const discoveredLinks = extractInternalLinks(homepageHtml, websiteUrl);
@@ -1390,6 +1491,7 @@ export async function POST(req: NextRequest) {
         const metaDescription = useHtml ? extractMetaDescription(useHtml) : null;
         const h1Count = useHtml ? countTag(useHtml, "h1") : 0;
         const formCount = useHtml ? countTag(useHtml, "form") : 0;
+        const enquiryFormCount = useHtml ? countEnquiryForms(useHtml) : 0;
         const buttonCount = useHtml ? countTag(useHtml, "button") : 0;
         const emails = useHtml ? extractEmails(useHtml) : [];
         const phones = useHtml ? extractPhones(useHtml) : [];
@@ -1447,6 +1549,12 @@ export async function POST(req: NextRequest) {
             finding_value: String(formCount),
             finding_context: `Page contains ${formCount} form element(s).`,
           },
+          {
+  page_id: pageRow.id,
+  finding_type: "enquiry_form_count",
+  finding_value: String(enquiryFormCount),
+  finding_context: `Page contains ${enquiryFormCount} potential customer enquiry form(s).`,
+},
           {
             page_id: pageRow.id,
             finding_type: "button_count",
@@ -1562,6 +1670,9 @@ export async function POST(req: NextRequest) {
       (f) => f.finding_type === "booking_widget" && f.finding_value === "true"
     );
     const formFindings = findings.filter((f) => f.finding_type === "form_count");
+    const enquiryFormFindings = findings.filter(
+  (f) => f.finding_type === "enquiry_form_count"
+);
     const buttonFindings = findings.filter(
       (f) => f.finding_type === "button_count"
     );
@@ -1585,10 +1696,17 @@ export async function POST(req: NextRequest) {
       (sum, f) => sum + (parseInt(f.finding_value, 10) || 0),
       0
     );
+    const totalEnquiryForms = enquiryFormFindings.reduce(
+  (sum, f) => sum + (parseInt(f.finding_value, 10) || 0),
+  0
+);
 
     const pagesWithNoForms = formFindings.filter(
       (f) => (parseInt(f.finding_value, 10) || 0) === 0
     ).length;
+    const pagesWithNoEnquiryForms = enquiryFormFindings.filter(
+  (f) => (parseInt(f.finding_value, 10) || 0) === 0
+).length;
 
     const pagesWithNoButtons = buttonFindings.filter(
       (f) => (parseInt(f.finding_value, 10) || 0) === 0
@@ -1611,6 +1729,7 @@ export async function POST(req: NextRequest) {
     } = calculateScores({
       totalPages,
       pagesWithNoForms,
+      pagesWithNoEnquiryForms,
       pagesWithNoButtons,
       pagesWithNoH1,
       missingTitleCount: missingTitleFindings.length,
@@ -1619,6 +1738,7 @@ export async function POST(req: NextRequest) {
       hasPhone,
       hasBooking,
       totalForms,
+      totalEnquiryForms,
       totalButtons,
     });
 
@@ -1670,6 +1790,7 @@ export async function POST(req: NextRequest) {
       hasPhone,
       hasEmail,
       totalForms,
+      totalEnquiryForms,
       totalPages,
       pagesWithNoForms,
       pagesWithNoButtons,
@@ -1683,6 +1804,7 @@ export async function POST(req: NextRequest) {
       hasPhone,
       hasBooking,
       totalForms,
+      totalEnquiryForms,
       response_efficiency_score,
       crm_data_score,
       totalPages,
@@ -1709,10 +1831,12 @@ export async function POST(req: NextRequest) {
       hasPhone,
       hasEmail,
       totalForms,
+      totalEnquiryForms,
       response_efficiency_score,
       crm_data_score,
       automation_score,
       pagesWithNoForms,
+      pagesWithNoEnquiryForms,
       pagesWithNoButtons,
     });
 
@@ -1720,10 +1844,12 @@ export async function POST(req: NextRequest) {
       businessName,
       hasPhone,
       totalForms,
+      totalEnquiryForms,
       crm_data_score,
       automation_score,
       hasBooking,
       pagesWithNoForms,
+      pagesWithNoEnquiryForms,
       pagesWithNoButtons,
     });
 
@@ -1732,6 +1858,7 @@ export async function POST(req: NextRequest) {
       hasEmail,
       hasBooking,
       totalForms,
+      totalEnquiryForms,
       crm_data_score,
     });
 

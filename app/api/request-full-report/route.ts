@@ -4,7 +4,7 @@ import { Resend } from "resend";
 
 export const runtime = "nodejs";
 
-const BOOKING_URL = "https://api.leadconnectorhq.com/widget/booking/a9PnMq5n6AtbQvx4YDVN";
+const BOOKING_URL = "https://calendar.app.google/VsbejKDfqQrAsx7h6";
 
 function escapeHtml(input: unknown): string {
   return String(input ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
