@@ -209,6 +209,9 @@ function detectBookingWidget(html: string): boolean {
     "squareup.com/appointments",
     "leadconnectorhq.com/widget/booking/",
     "app.gohighlevel.com/v2/preview/",
+    "calendar.app.google/",
+    "calendar.google.com/calendar/appointments/",
+    "calendar.google.com/calendar/u/0/appointments/",
   ];
 
   return bookingPlatforms.some((platform) =>
@@ -907,7 +910,7 @@ function buildDetectedStack(params: {
     website_form: totalEnquiryForms > 0 ? "Detected" : "Not detected",
     live_chat: "Not detected",
     ai_chatbot: "Not detected",
-    crm: crm_data_score >= 12 ? "Detected" : "Unclear",
+    crm: "Unclear",
     missed_call_handling: "Not detected",
     after_hours_response:
       hasBooking || hasPhone ? "Possible / unconfirmed" : "Weak or not detected",
