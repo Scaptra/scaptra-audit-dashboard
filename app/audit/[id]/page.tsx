@@ -6,7 +6,7 @@ const supabase = createClient(
 );
 
 const BOOKING_URL =
-  "https://api.leadconnectorhq.com/widget/booking/a9PnMq5n6AtbQvx4YDVN";
+  "https://calendar.app.google/VsbejKDfqQrAsx7h6";
 
 type Opportunity = { title: string; description: string };
 
